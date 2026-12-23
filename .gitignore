@@ -52,3 +52,17 @@ series/cross_cyl_f50_a1.30mm.stl
 series/cross_cyl_f60_a1.40mm.stl
 series/cross_cyl_f70_a1.80mm.stl
 series/cross_cyl_f80_a3.10mm.stl
+materials/ф__0.5wt.json
+materials/й__1wt.json
+materials/й__0.5wt.json
+materials/1_wt.json
+materials/1_wt_20.json
+lattice_db/records/00006_em/spectrum.png
+lattice_db/records/00006_em/data.json
+lattice_db/records/00005_em/spectrum.png
+lattice_db/records/00005_em/data.json
+lattice_db/records/00004_em/spectrum.png
+lattice_db/records/00004_em/data.json
+__pycache__/lattice_materials.cpython-313.pyc
+__pycache__/lattice_em.cpython-313.pyc
+правки.txt

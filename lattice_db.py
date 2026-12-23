@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS mc(record_id INTEGER, n_points INTEGER, f_mc REAL);
 CREATE TABLE IF NOT EXISTS curves(
   record_id INTEGER, shape TEXT, f REAL, E_rel REAL, G_rel REAL, strength_rel REAL, eff REAL,
   E_MPa REAL, sigma_MPa REAL);
+CREATE TABLE IF NOT EXISTS em(
+  record_id INTEGER, wave TEXT, mode TEXT, n_layers INTEGER, T_mm REAL, n_c INTEGER, f_ghz REAL,
+  eps_mat REAL, sigma_mat REAL, s11_re REAL, s11_im REAL, s21_re REAL, s21_im REAL, absorption REAL);
 CREATE TABLE IF NOT EXISTS files(record_id INTEGER, kind TEXT, path TEXT);
 """
 
@@ -222,12 +225,64 @@ class LatticeDB:
     def delete_record(self, rid):
         with self._con() as c:
             row = c.execute("SELECT folder FROM records WHERE id=?", (rid,)).fetchone()
-            for t in ("sample", "mech", "mc", "curves", "files"):
+            for t in ("sample", "mech", "mc", "curves", "em", "files"):
                 c.execute(f"DELETE FROM {t} WHERE record_id=?", (rid,))
             c.execute("DELETE FROM records WHERE id=?", (rid,))
         if row and row["folder"]:
             shutil.rmtree(self.abspath(row["folder"]), ignore_errors=True)
         self.export_xlsx()
+
+    # ---- ЭМ-расчёт стека
+    def add_em_record(self, q, plan, res, report, name, notes=""):
+        """Сохраняет расчёт FDTD: строки таблицы em (по частоте), data.json (всё для повторения) и график."""
+        T = float(sum(ly["T_used"] for ly in plan))
+        f_avg = float(sum(ly["f"] * ly["T_used"] for ly in plan) / T)
+        layers = []
+        for ly in plan:
+            d = {k: ly[k] for k in ("shape", "f", "s", "a", "nz", "T_used")}
+            if L.is_voxel(ly["shape"]):
+                arr = L.voxel_array(ly["shape"])
+                d["voxels"] = dict(shape=list(arr.shape), bits="".join("1" if v else "0" for v in arr.ravel()))
+            layers.append(d)
+        keys = ("layers", "W", "H", "common", "fit", "mode", "wave", "f0", "f1", "npts", "n_c", "T", "dmin",
+                "gapmin", "seg", "rule", "mat_label", "ffield", "auto", "tol", "max_points")
+        params = dict(em_stack={k: q.get(k) for k in keys})
+        params["em_stack"]["table"] = [[float(x) for x in col] for col in q["table"]]
+        cplx = lambda v: [[float(x.real), float(x.imag)] for x in v]
+        data = dict(params, plan=layers, f=[float(x) for x in res["f"]], S11=cplx(res["S11"]), S21=cplx(res["S21"]),
+                    grid=dict(nx=res["nx"], ny=res["ny"], nz=res["nz"], dx=res["dx"], dy=res["dy"], dz=res["dz"]),
+                    not_decayed=res["not_decayed"], auto_info=res["auto"])
+        with self._con() as c:
+            rid = c.execute("""INSERT INTO records(created,name,notes,shape,shape_ru,f_target,params_json,report)
+                VALUES(?,?,?,?,?,?,?,?)""", (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), name, notes,
+                "stack", f"ЭМ: стек, слоёв {len(plan)}", f_avg, json.dumps(params, ensure_ascii=False), report)
+                ).lastrowid
+            rel = os.path.join("records", f"{rid:05d}_em")
+            os.makedirs(self.abspath(rel), exist_ok=True)
+            c.execute("UPDATE records SET folder=? WHERE id=?", (rel, rid))
+            for i, f in enumerate(res["f"]):
+                a, b = res["S11"][i], res["S21"][i]
+                c.execute("INSERT INTO em VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                    rid, q["wave"], q["mode"], len(plan), T, q["n_c"], float(f), float(res["eps_f"][i]),
+                    float(res["sigma_f"][i]), float(a.real), float(a.imag), float(b.real), float(b.imag),
+                    float(res["A"][i])))
+            jp = os.path.join(rel, "data.json")
+            with open(self.abspath(jp), "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            fig = Figure(figsize=(6, 4))
+            ax = fig.add_subplot(111)
+            ax.plot(res["f"], np.abs(res["S11"]), "o-", label="|S11|")
+            ax.plot(res["f"], np.abs(res["S21"]), "o-", label="|S21|")
+            ax.plot(res["f"], res["A"], "k--", label="поглощение")
+            ax.set_xlabel("Частота, ГГц")
+            ax.set_ylim(0, 1.05)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=8)
+            png = os.path.join(rel, "spectrum.png")
+            _save_fig(fig, self.abspath(png))
+            c.executemany("INSERT INTO files VALUES(?,?,?)", [(rid, "em_data", jp), (rid, "em_spectrum", png)])
+        self.export_xlsx()
+        return rid
 
     # ---- создание записи
     def add_record(self, p, res, name, notes="", with_curves=True, curve_fs=None, curve_cache=None,
@@ -339,7 +394,7 @@ class LatticeDB:
             return rid
         except Exception:
             with self._con() as c:
-                for t in ("sample", "mech", "mc", "curves", "files"):
+                for t in ("sample", "mech", "mc", "curves", "em", "files"):
                     c.execute(f"DELETE FROM {t} WHERE record_id=?", (rid,))
                 c.execute("DELETE FROM records WHERE id=?", (rid,))
             shutil.rmtree(folder, ignore_errors=True)
@@ -375,6 +430,10 @@ class LatticeDB:
                  ROUND(E_rel,4) AS "E/E_s", ROUND(G_rel,4) AS "G/E_s", ROUND(strength_rel,4) AS "σ/σ_s",
                  ROUND(eff,4) AS "E/f", ROUND(E_MPa,1) AS "E, МПа", ROUND(sigma_MPa,2) AS "σ, МПа"
                  FROM curves ORDER BY record_id, f"""),
+            ("ЭМ-расчёты", """SELECT record_id AS "ID", wave AS "Волна", mode AS "Режим", n_layers AS "Слоёв",
+                 ROUND(T_mm,3) AS "Толщина, мм", n_c AS "Ячеек сетки", f_ghz AS "f, ГГц", eps_mat AS "ε′ материала",
+                 sigma_mat AS "σ материала, См/м", s11_re AS "S11 Re", s11_im AS "S11 Im", s21_re AS "S21 Re",
+                 s21_im AS "S21 Im", absorption AS "Поглощение" FROM em ORDER BY record_id, f_ghz"""),
             ("Файлы", """SELECT record_id AS "ID", kind AS "Тип", path AS "Путь" FROM files ORDER BY record_id"""),
         ]
         wb = Workbook()

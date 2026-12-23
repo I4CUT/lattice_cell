@@ -17,6 +17,7 @@ import math
 import queue
 import sys
 import threading
+import time
 import traceback
 from argparse import Namespace
 import subprocess
@@ -26,6 +27,7 @@ from tkinter import ttk, filedialog, messagebox
 import numpy as np
 import matplotlib
 import matplotlib.image
+import matplotlib.patches
 matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
@@ -36,6 +38,8 @@ import lattice_cell as L
 import lattice_db as D
 import lattice_layers as Y
 import lattice_voxels as V
+import lattice_em as EM
+import lattice_materials as MAT
 
 SHAPE_BY_LABEL = {}
 LABELS = []
@@ -53,6 +57,13 @@ RULE_BY_LABEL = {v: k for k, v in L.EPS_RULES.items()}
 WG_VALUES = ["Свой размер"] + [f"{n}  ({a:g}×{b:g} мм, {lo:g}–{hi:g} ГГц)"
                                for n, (a, b, lo, hi) in L.WAVEGUIDES.items()]
 DB_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lattice_db")
+MAT_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "materials")
+MAT_TABLE = "Таблица вкладки «Материал»"
+# карты: (ключ поля, заголовок, палитра, ключ векторного поля для стрелок)
+EM_MAPS = (("Emag", "|E|, В/м", "viridis", None), ("Hmag", "|H|, А/м", "viridis", None),
+           ("Jmag", "|J|, А/м² (стрелки: Re J)", "inferno", "Jre"), ("loss", "Джоулевы потери p, Вт/м³", "magma", None),
+           ("fmag", "Сила Лоренца |f|, Н/м³ (стрелки)", "cividis", "force"),
+           ("struct", "Печатаемая структура (материал - синий)", "Blues", None))
 LIB_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "custom_shapes")
 
 
@@ -218,6 +229,13 @@ class App(ttk.Frame):
         self.db_root = DB_DEFAULT
         self.layers = []
         self.ly_res = None
+        self.em_res = None
+        self.em_stop = threading.Event()
+        self.mat_lib = MAT.MaterialLibrary(MAT_DEFAULT)
+        self.mat_rows = []
+        self.mat_label = "таблица"
+        self.mat_hint = (None, None)
+        self.mat_notes = []
         self._db_img_paths = {}
         self.curve_stop = threading.Event()
         master.title("Генератор решётчатых ячеек для фотополимерной печати")
@@ -241,16 +259,18 @@ class App(ttk.Frame):
         self.pg_cell = ttk.Frame(self.top)
         self.pg_vx = ttk.Frame(self.top)
         self.pg_str = ttk.Frame(self.top)
+        self.pg_mat = ttk.Frame(self.top)
         self.pg_ly = ttk.Frame(self.top)
         self.pg_db = ttk.Frame(self.top)
-        for pg, title in ((self.pg_cell, "Эффективная среда"), (self.pg_vx, "Конструктор ячейки"),
-                          (self.pg_str, "Прочность"),
-                          (self.pg_ly, "Многослойная структура"), (self.pg_db, "База данных")):
+        for pg, title in ((self.pg_cell, "Эффективная среда"), (self.pg_mat, "Материал"),
+                          (self.pg_ly, "Многослойная структура"), (self.pg_str, "Прочность"),
+                          (self.pg_vx, "Конструктор ячейки"), (self.pg_db, "База данных")):
             self.top.add(pg, text=title)
         self._build_left(self.pg_cell)
         self._build_right(self.pg_cell)
         self._build_voxel_page(self.pg_vx)
         self._build_strength_page(self.pg_str)
+        self._build_material_page(self.pg_mat)
         self._build_layers_tab(self.pg_ly)
         self._build_db_page(self.pg_db)
         self._build_menu()
@@ -265,6 +285,7 @@ class App(ttk.Frame):
         self.v_needE = tk.StringVar(value="300")
         self.v_mech = tk.BooleanVar(value=False)
         self.v_dmin, self.v_gap = tk.StringVar(value="0.3"), tk.StringVar(value="0.5")
+        self.mat_active_var = tk.StringVar(value="Материал не задан: заполните таблицу в разделе «Материал (УНТ)»")
 
     def _build_statusbar(self):
         sb = ttk.Frame(self, padding=(8, 2, 8, 4))
@@ -373,10 +394,8 @@ class App(ttk.Frame):
         self.v_freq = tk.StringVar(value="12.4")
         self.e_freq = ttk.Entry(b, textvariable=self.v_freq, width=8, state="disabled")
         self.e_freq.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=2)
-        ttk.Label(b, text="ε материала").grid(row=2, column=0, sticky="w")
-        self.v_eps = tk.StringVar(value="3.0")
-        self.e_eps = ttk.Entry(b, textvariable=self.v_eps, width=8, state="disabled")
-        self.e_eps.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=2)
+        ttk.Label(b, text="ε′ берётся из таблицы материала на этой частоте", foreground="#777").grid(
+            row=2, column=0, columnspan=2, sticky="w")
 
         # --- модель
         b = box("Модель и проверка")
@@ -680,7 +699,6 @@ class App(ttk.Frame):
     def _toggle_freq(self):
         st = "normal" if (self.v_usef.get() or (self.v_sample.get() and self.v_quarter.get())) else "disabled"
         self.e_freq.configure(state=st)
-        self.e_eps.configure(state=st)
 
     @staticmethod
     def _num(s, name, lo=None, hi=None):
@@ -719,7 +737,7 @@ class App(ttk.Frame):
                          1.0 if p["quarter"] else self._num(self.v_T.get(), "Толщина образца", 0.5, 400))
             if p["quarter"]:
                 p["f0"] = self._num(self.v_freq.get(), "Частота f0 (блок «Эффективная среда»)", 0.1, 1000)
-                p["eps_r"] = self._num(self.v_eps.get(), "ε смолы (блок «Эффективная среда»)", 1, 100)
+                p["eps_r"] = float(self._mat_at(p["f0"])[1][0])
         if L.is_voxel(p["shape"]):
             if p["shape"][4:] not in L.VOXEL_SHAPES:
                 raise ValueError("Воксельная форма не найдена в библиотеке: " + p["shape"][4:])
@@ -729,7 +747,7 @@ class App(ttk.Frame):
             p["a"] = self._num(self.v_a.get(), "Размер ячейки a", 0.1, 100)
         if p["use_freq"]:
             p["freq"] = self._num(self.v_freq.get(), "Частота", 0.1, 1000)
-            p["eps"] = self._num(self.v_eps.get(), "ε", 1, 100)
+            p["eps"] = float(self._mat_at(p["freq"])[1][0])
         return p
 
     def _set_busy(self, busy, msg=None):
@@ -793,6 +811,11 @@ class App(ttk.Frame):
                     self._draw_curves()
                     self.top.select(self.pg_str)
                     self.nb_str.select(0)
+                elif msg[0] == "emcheck":
+                    self._set_busy(False, "Проверка решателя завершена")
+                    self._ly_say(msg[1])
+                    self.top.select(self.pg_ly)
+                    self.ly_nb.select(5)
                 elif msg[0] == "smaps":
                     self._show_smaps(msg[1], msg[2])
                 elif msg[0] == "text":
@@ -987,7 +1010,7 @@ class App(ttk.Frame):
     def _vars(self):
         return {"shape": self.v_shape, "f": self.v_f, "auto": self.v_auto, "a": self.v_a,
                 "dmin": self.v_dmin, "gap": self.v_gap, "usef": self.v_usef, "freq": self.v_freq,
-                "eps": self.v_eps, "seg": self.v_seg, "tile": self.v_tile, "mc": self.v_mc,
+                "seg": self.v_seg, "tile": self.v_tile, "mc": self.v_mc,
                 "sample": self.v_sample, "wg": self.v_wg, "quarter": self.v_quarter, "rule": self.v_rule, "W": self.v_W, "H": self.v_H, "T": self.v_T, "fit": self.v_fit,
                 "mech": self.v_mech, "Es": self.v_Es, "sig": self.v_sig, "nu": self.v_nu, "mn": self.v_mn,
                 "needE": self.v_needE, "gfs": self.v_gfs, "gq": self.v_gq, "gmech": self.v_gmech}
@@ -1114,9 +1137,9 @@ class App(ttk.Frame):
         self.vl_shape = tk.StringVar(value=LABELS[0])
         self.vl_f, self.vl_T, self.vl_a = tk.StringVar(value="30"), tk.StringVar(value="2.0"), tk.StringVar(value="")
         ttk.Label(b, text="Форма").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        cb_ = ttk.Combobox(b, textvariable=self.vl_shape, values=LABELS, state="readonly", width=24)
+        cb_ = ttk.Combobox(b, textvariable=self.vl_shape, state="readonly", width=24,
+                           postcommand=lambda: cb_.configure(values=[L.SHAPE_RU[Y.SOLID]] + LABELS))
         cb_.grid(row=1, column=1, columnspan=3, sticky="ew", pady=(6, 0), padx=(6, 0))
-        self._shape_cbs.append(cb_)
         for r_, (lab, var) in enumerate((("f слоя, %", self.vl_f), ("Толщина слоя, мм", self.vl_T),
                                          ("a, мм (пусто = авто)", self.vl_a)), start=2):
             ttk.Label(b, text=lab).grid(row=r_, column=0, sticky="w")
@@ -1127,28 +1150,6 @@ class App(ttk.Frame):
                          ("Удалить", self._ly_del), ("↑", lambda: self._ly_move(-1)), ("↓", lambda: self._ly_move(1)),
                          ("Очистить", self._ly_clear)):
             ttk.Button(bf, text=txt, command=cmd, width=len(txt) + 2 if len(txt) > 1 else 3).pack(side="left", padx=1)
-
-        # --- градиент
-        b = box("Генератор градиента (заполняет таблицу слоёв)")
-        self.vg_shape = tk.StringVar(value=LABELS[0])
-        self.vg_f0, self.vg_f1, self.vg_n = tk.StringVar(value="15"), tk.StringVar(value="60"), tk.StringVar(value="5")
-        self.vg_T, self.vg_p = tk.StringVar(value="8.0"), tk.StringVar(value="2.0")
-        self.vg_prof = tk.StringVar(value=Y.PROFILES["eps_exp"])
-        ttk.Label(b, text="Форма").grid(row=0, column=0, sticky="w")
-        cb_ = ttk.Combobox(b, textvariable=self.vg_shape, values=LABELS, state="readonly", width=24)
-        cb_.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-        self._shape_cbs.append(cb_)
-        for r_, (lab, var) in enumerate((("f слоя 1 (у воздуха), %", self.vg_f0), ("f последнего слоя, %", self.vg_f1),
-                                         ("Число слоёв", self.vg_n), ("Полная толщина, мм", self.vg_T)), start=1):
-            ttk.Label(b, text=lab).grid(row=r_, column=0, sticky="w")
-            ttk.Entry(b, textvariable=var, width=8).grid(row=r_, column=1, sticky="w", padx=(6, 0), pady=1)
-        ttk.Label(b, text="Профиль").grid(row=5, column=0, sticky="w")
-        ttk.Combobox(b, textvariable=self.vg_prof, values=list(Y.PROFILES.values()), state="readonly",
-                     width=34).grid(row=5, column=1, sticky="ew", padx=(6, 0))
-        ttk.Label(b, text="Показатель p (степенной)").grid(row=6, column=0, sticky="w")
-        ttk.Entry(b, textvariable=self.vg_p, width=8).grid(row=6, column=1, sticky="w", padx=(6, 0), pady=1)
-        ttk.Button(b, text="Сгенерировать слои", command=self._ly_generate).grid(
-            row=7, column=0, columnspan=2, sticky="ew", pady=(4, 0))
 
         # --- образец
         b = box("Образец")
@@ -1180,27 +1181,79 @@ class App(ttk.Frame):
                      width=6).grid(row=2, column=1, sticky="w", padx=(6, 0), pady=1)
 
         # --- ЭМ
-        b = box("ЭМ-оценка (метод матриц передачи)")
-        self.ve_eps, self.ve_tan = self.v_eps, tk.StringVar(value="0.02")      # ε смолы - общая с разделом «Эффективная среда»
+        b = box("ЭМ-оценка")
         self.ve_rule = self.v_rule
         self.ve_mode = tk.StringVar(value="Образец в линии: S11, S21")
-        self.ve_wave = tk.StringVar(value="H10 в волноводе")
-        self.ve_f0, self.ve_f1, self.ve_np = tk.StringVar(value="8.2"), tk.StringVar(value="12.4"), tk.StringVar(value="121")
-        rows = (("ε′ смолы", ttk.Entry, self.ve_eps, {}), ("tg δ смолы", ttk.Entry, self.ve_tan, {}),
-                ("f мин, ГГц", ttk.Entry, self.ve_f0, {}), ("f макс, ГГц", ttk.Entry, self.ve_f1, {}),
+        self.ve_wave = tk.StringVar(value="Плоская волна (нормально)")
+        self.ve_f0, self.ve_f1, self.ve_np = tk.StringVar(value="8.2"), tk.StringVar(value="12.4"), tk.StringVar(value="11")
+        rows = (("f мин, ГГц", ttk.Entry, self.ve_f0, {}), ("f макс, ГГц", ttk.Entry, self.ve_f1, {}),
                 ("Точек", ttk.Entry, self.ve_np, {}))
         r_ = 0
         for lab, cls, var, kw in rows:
             ttk.Label(b, text=lab).grid(row=r_, column=0, sticky="w")
             cls(b, textvariable=var, width=8, **kw).grid(row=r_, column=1, sticky="w", padx=(6, 0), pady=1)
             r_ += 1
-        for lab, var, vals in (("Формула ε эфф.", self.ve_rule, list(L.EPS_RULES.values())),
-                               ("Режим", self.ve_mode, ["Образец в линии: S11, S21", "Металлическая стенка за образцом"]),
+        for lab, var, vals in (("Режим", self.ve_mode, ["Образец в линии: S11, S21", "Металлическая стенка за образцом"]),
                                ("Волна", self.ve_wave, ["H10 в волноводе", "Плоская волна (нормально)"])):
             ttk.Label(b, text=lab).grid(row=r_, column=0, sticky="w")
             ttk.Combobox(b, textvariable=var, values=vals, state="readonly", width=32).grid(
                 row=r_, column=1, sticky="ew", padx=(6, 0), pady=1)
             r_ += 1
+
+        ttk.Label(b, text="Материал").grid(row=r_, column=0, sticky="w")
+        self.vl_mat = tk.StringVar(value=MAT_TABLE)
+        cbm = ttk.Combobox(b, textvariable=self.vl_mat, state="readonly", width=32,
+                           postcommand=lambda: cbm.configure(
+                               values=[MAT_TABLE] + [it["name"] for it in self.mat_lib.sorted_items()]))
+        cbm.grid(row=r_, column=1, sticky="ew", padx=(6, 0), pady=1)
+        cbm.bind("<<ComboboxSelected>>", lambda e: self._ly_pick_material())
+        self.v_auto_f = tk.BooleanVar(value=False)
+        self.v_tol, self.v_maxp = tk.StringVar(value="0.02"), tk.StringVar(value="15")
+        ttk.Checkbutton(b, text="Автовыбор частот (поле «Точек» не используется)", variable=self.v_auto_f).grid(
+            row=r_ + 3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        for k_, (lab, var) in enumerate((("Допуск по |S|", self.v_tol), ("Макс. число точек", self.v_maxp)), start=4):
+            ttk.Label(b, text=lab).grid(row=r_ + k_, column=0, sticky="w")
+            ttk.Entry(b, textvariable=var, width=8).grid(row=r_ + k_, column=1, sticky="w", padx=(6, 0), pady=1)
+        self.v_em_db = tk.BooleanVar(value=True)
+        ttk.Checkbutton(b, text="Сохранять расчёт в базу данных", variable=self.v_em_db).grid(
+            row=r_ + 6, column=0, columnspan=2, sticky="w")
+        ttk.Label(b, textvariable=self.mat_active_var, foreground="#555", wraplength=380).grid(
+            row=r_ + 1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Button(b, text="Открыть таблицу для правки", command=lambda: self.top.select(self.pg_mat)).grid(
+            row=r_ + 2, column=0, columnspan=2, sticky="ew")
+
+        def row(b, r, label, var, width=8):
+            ttk.Label(b, text=label).grid(row=r, column=0, sticky="w")
+            ttk.Entry(b, textvariable=var, width=width).grid(row=r, column=1, sticky="w", padx=(6, 0), pady=1)
+
+        b = box("Сетка и время расчёта")
+        self.em_nc, self.em_T = tk.StringVar(value="8"), tk.StringVar(value="8")
+        ttk.Label(b, text="Ячеек FDTD на период").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(b, textvariable=self.em_nc, values=["8", "12", "16", "20", "24"], state="readonly",
+                     width=6).grid(row=0, column=1, sticky="w", padx=(6, 0), pady=1)
+        row(b, 1, "Макс. время, нс", self.em_T)
+        ttk.Label(b, text="Каждая частота - отдельный расчёт. Плоская волна: от минут; H10 (всё сечение): может идти "
+                          "часами - начните с 8 ячеек и нескольких точек.", foreground="#777", wraplength=360).grid(
+            row=2, column=0, columnspan=2, sticky="w")
+
+        b = box("Карты полей и токов")
+        self.em_ff = tk.StringVar(value="10.3")
+        row(b, 0, "Частота карт, ГГц", self.em_ff)
+        self.em_plane = tk.StringVar(value="XZ (вдоль толщины)")
+        ttk.Label(b, text="Плоскость среза").grid(row=1, column=0, sticky="w")
+        cbp = ttk.Combobox(b, textvariable=self.em_plane,
+                           values=["XZ (вдоль толщины)", "YZ (вдоль толщины)", "XY (поперёк)"],
+                           state="readonly", width=20)
+        cbp.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+        cbp.bind("<<ComboboxSelected>>", lambda e: self._em_draw_fields())
+        self.em_idx = tk.StringVar(value="0")
+        ttk.Label(b, text="Номер среза").grid(row=2, column=0, sticky="w")
+        sp = ttk.Spinbox(b, from_=0, to=200, textvariable=self.em_idx, width=6, command=self._em_draw_fields)
+        sp.grid(row=2, column=1, sticky="w", padx=(6, 0))
+        sp.bind("<Return>", lambda e: self._em_draw_fields())
+        self.em_do_fields = tk.BooleanVar(value=True)
+        ttk.Checkbutton(b, text="Считать поля, токи, потери и силу Лоренца", variable=self.em_do_fields).grid(
+            row=3, column=0, columnspan=2, sticky="w")
 
         # --- кнопки
         self.btn_ly = ttk.Button(inner, text="Рассчитать план слоёв и ЭМ (быстро)",
@@ -1208,6 +1261,9 @@ class App(ttk.Frame):
         self.btn_ly.pack(fill="x", pady=2, ipady=2)
         self.btn_ly3d = ttk.Button(inner, text="Построить 3D-модель стека", command=lambda: self.on_ly_calc(True))
         self.btn_ly3d.pack(fill="x", pady=2, ipady=2)
+        ttk.Button(inner, text="Остановить расчёт", command=lambda: self.em_stop.set()).pack(fill="x", pady=1)
+        ttk.Button(inner, text="Проверка решателя (однородный слой)", command=self.on_em_check).pack(fill="x", pady=1)
+        ttk.Button(inner, text="Экспорт данных ЭМ (XLSX/CSV)…", command=self.on_em_export).pack(fill="x", pady=1)
         self.btn_lysave = ttk.Button(inner, text="Сохранить STL стека…", command=lambda: self.on_ly_save("stl"),
                                      state="disabled")
         self.btn_lysave.pack(fill="x", pady=2)
@@ -1242,6 +1298,26 @@ class App(ttk.Frame):
         self.cv_ls = FigureCanvasTkAgg(self.fig_ls, master=t)
         self.cv_ls.get_tk_widget().pack(fill="both", expand=True)
         NavigationToolbar2Tk(self.cv_ls, t).update()
+        for attr, title in (("p", "ε и μ эффективные"), ("f", "Поля, токи, силы")):
+            t = ttk.Frame(sub); sub.add(t, text=title)
+            fig = Figure(figsize=(7, 5), dpi=100)
+            cvx = FigureCanvasTkAgg(fig, master=t)
+            cvx.get_tk_widget().pack(fill="both", expand=True)
+            NavigationToolbar2Tk(cvx, t).update()
+            setattr(self, "fig_em" + attr, fig)
+            setattr(self, "cv_em" + attr, cvx)
+        # переключатель карт (пакуется перед холстом, чтобы не пропадал в небольшом окне)
+        canvas = self.cv_emf.get_tk_widget()
+        bar = ttk.Frame(canvas.master, padding=(4, 2))
+        bar.pack(side="bottom", fill="x", before=canvas)
+        self.em_map = 0
+        self.v_map_name = tk.StringVar(value=EM_MAPS[0][1])
+        self.v_map_full = tk.BooleanVar(value=False)
+        ttk.Button(bar, text="◀", width=4, command=lambda: self._em_step(-1)).pack(side="left")
+        ttk.Label(bar, textvariable=self.v_map_name, width=44, anchor="center").pack(side="left", padx=6)
+        ttk.Button(bar, text="▶", width=4, command=lambda: self._em_step(1)).pack(side="left")
+        ttk.Checkbutton(bar, text="Весь образец поперёк (иначе 2 ячейки)", variable=self.v_map_full,
+                        command=self._em_draw_fields).pack(side="left", padx=12)
         t = ttk.Frame(sub); sub.add(t, text="Отчёт")
         self.ly_txt = tk.Text(t, wrap="word", font=("Courier", 10), padx=8, pady=8, state="disabled")
         sb = ttk.Scrollbar(t, command=self.ly_txt.yview)
@@ -1249,15 +1325,16 @@ class App(ttk.Frame):
         sb.pack(side="right", fill="y")
         self.ly_txt.pack(side="left", fill="both", expand=True)
         self.ly_txt.tag_configure("warn", foreground="#b00020")
-        self._ly_generate(silent=True)
+        self._ly_refresh()
 
     # --- таблица слоёв
     def _ly_read_form(self):
-        f = self._num(self.vl_f.get(), "f слоя, %", 1, 99) / 100
+        solid = self.vl_shape.get() == L.SHAPE_RU[Y.SOLID]
+        f = 1.0 if solid else self._num(self.vl_f.get(), "f слоя, %", 1, 99) / 100
         T = self._num(self.vl_T.get(), "Толщина слоя, мм", 0.1, 200)
         a = self.vl_a.get().strip()
         a = self._num(a, "a, мм", 0.1, 100) if a else None
-        return dict(shape=SHAPE_BY_LABEL[self.vl_shape.get()], f=f, thickness=T, a=a)
+        return dict(shape=Y.SOLID if solid else SHAPE_BY_LABEL[self.vl_shape.get()], f=f, thickness=T, a=a)
 
     def _ly_refresh(self, select=None, plan=None):
         self.ly_tree.delete(*self.ly_tree.get_children())
@@ -1281,7 +1358,8 @@ class App(ttk.Frame):
             return
         ly = self.layers[i]
         self.vl_shape.set(L.SHAPE_RU[ly["shape"]])
-        self.vl_f.set(f"{ly['f'] * 100:g}")
+        if ly["shape"] != Y.SOLID:
+            self.vl_f.set(f"{ly['f'] * 100:g}")
         self.vl_T.set(f"{ly['thickness']:g}")
         self.vl_a.set(f"{ly['a']:g}" if ly["a"] else "")
 
@@ -1335,95 +1413,133 @@ class App(ttk.Frame):
             self.vl_W.set(f"{a_:g}"); self.vl_H.set(f"{b_:g}")
             self.ve_f0.set(f"{lo:g}"); self.ve_f1.set(f"{hi:g}")
 
-    def _ly_generate(self, silent=False):
-        try:
-            f0 = self._num(self.vg_f0.get(), "f слоя 1, %", 1, 99) / 100
-            f1 = self._num(self.vg_f1.get(), "f последнего слоя, %", 1, 99) / 100
-            n = int(self._num(self.vg_n.get(), "Число слоёв", 1, 40))
-            T = self._num(self.vg_T.get(), "Полная толщина, мм", 0.2, 400)
-            pw_ = self._num(self.vg_p.get(), "p", 0.1, 10)
-            prof = {v: k for k, v in Y.PROFILES.items()}[self.vg_prof.get()]
-            eps = self._num(self.ve_eps.get(), "ε′ смолы", 1, 100)
-            rule = RULE_BY_LABEL[self.ve_rule.get()]
-        except ValueError as e:
-            if not silent:
-                messagebox.showerror("Ошибка ввода", str(e))
-            return
-        fs = Y.gradient_fs(f0, f1, n, prof, pw_, eps, rule)
-        shape = SHAPE_BY_LABEL[self.vg_shape.get()]
-        self.layers = [dict(shape=shape, f=f, thickness=T / n, a=None) for f in fs]
-        self._ly_refresh()
-
     # --- расчёт
-    def _ly_params(self):
+    def _ly_params(self, em=True):
         W = self._num(self.vl_W.get(), "Ширина, мм", 0.5, 400)
         H = self._num(self.vl_H.get(), "Высота, мм", 0.5, 400)
         if not self.layers:
-            raise ValueError("Таблица слоёв пуста: добавьте слои или сгенерируйте градиент")
-        eps = self._num(self.ve_eps.get(), "ε′ смолы", 1, 100)
-        tan = self._num(self.ve_tan.get(), "tg δ", 0, 5)
+            raise ValueError("Таблица слоёв пуста: добавьте слои")
+        fa = self._num(self.ve_f0.get(), "f мин", 0.1, 500)
+        fb = self._num(self.ve_f1.get(), "f макс", 0.1, 500)
+        if fb <= fa:
+            raise ValueError("f макс должна быть больше f мин")
+        eps, ffield, table = 3.0 + 0j, None, None
+        if em:
+            self._mat_at([fa, fb])                                    # проверка диапазона
+            if self.em_do_fields.get():
+                ffield = self._num(self.em_ff.get(), "Частота карт", 0.1, 500)
+                self._mat_at(ffield)
+        try:
+            fc = 0.5 * (fa + fb)
+            table, er, sg = self._mat_at(fc)
+            eps = complex(er[0], -sg[0] / (2 * np.pi * fc * 1e9 * EM.EPS0))
+        except ValueError:
+            if em:
+                raise
         return dict(
+            auto=bool(self.v_auto_f.get()), tol=self._num(self.v_tol.get(), "Допуск по |S|", 0.001, 0.5),
+            max_points=int(self._num(self.v_maxp.get(), "Макс. число точек", 3, 200)),
+            save_db=bool(self.v_em_db.get()), db_root=self.db_root,
+            table=table, mat_label=self.mat_label, ffield=ffield,
+            n_c=int(self.em_nc.get()), T=self._num(self.em_T.get(), "Время, нс", 0.3, 200),
             layers=[dict(x) for x in self.layers], W=W, H=H,
             dmin=self._num(self.v_dmin.get(), "Мин. толщина стойки", 0.01, 10),
             gapmin=self._num(self.v_gap.get(), "Мин. просвет", 0.01, 20),
             seg=int(self.v_seg.get()), common=self.vl_common.get(), fit=self.vl_fit.get(),
-            eps=complex(eps, -eps * tan), rule=RULE_BY_LABEL[self.ve_rule.get()],
+            eps=eps, rule=RULE_BY_LABEL[self.ve_rule.get()],
             mode="twoport" if self.ve_mode.get().startswith("Образец") else "metal",
             wave="te10" if self.ve_wave.get().startswith("H10") else "plane",
-            f0=self._num(self.ve_f0.get(), "f мин", 0.1, 1000), f1=self._num(self.ve_f1.get(), "f макс", 0.1, 1000),
-            npts=int(self._num(self.ve_np.get(), "Точек", 5, 2000)))
+            f0=fa, f1=fb, npts=int(self._num(self.ve_np.get(), "Точек", 2, 400)))
 
     def on_ly_calc(self, build):
+        """build=True - только 3D-модель; False - план слоёв и ЭМ-расчёт FDTD."""
         if self.busy:
             return
         try:
-            q = self._ly_params()
+            q = self._ly_params(em=not build)
         except ValueError as e:
             messagebox.showerror("Ошибка ввода", str(e))
             return
-        if q["f1"] <= q["f0"]:
-            messagebox.showerror("Ошибка ввода", "f макс должна быть больше f мин")
-            return
-        self._set_busy(True, "Расчёт слоистой структуры…")
+        self.em_stop.clear()
+        self._set_busy(True, "Построение 3D-модели…" if build else "ЭМ-анализ: подготовка…")
 
         def work():
             try:
                 seg = q["seg"] if build else min(q["seg"], 32)
-                plan, warns = Y.plan_layers(q["layers"], q["dmin"], q["gapmin"], q["common"], 32 if not build else seg)
-                man = tm = info = None
+                plan, warns = Y.plan_layers(q["layers"], q["dmin"], q["gapmin"], q["common"], seg)
+                out = dict(plan=plan, warns=warns, q=q, built=build, man=None, tm=None, info=None, res=None)
                 if build:
-                    self.q.put(("dbstatus", "Сборка единой модели слоёв…"))
-                    man, info = Y.build_stack(plan, q["W"], q["H"], q["fit"], seg)
-                    tm = L.to_trimesh(man)
+                    out["man"], out["info"] = Y.build_stack(plan, q["W"], q["H"], q["fit"], seg)
+                    tm = L.to_trimesh(out["man"])
                     if len(tm.faces) > 40000:
                         try:
                             tm = tm.simplify_quadric_decimation(face_count=40000)
                         except Exception:                            # noqa: BLE001
                             pass
-                fr = np.linspace(q["f0"], q["f1"], q["npts"])
-                em = Y.tmm(plan, q["eps"], q["rule"], fr, q["mode"], q["wave"], q["W"])
-                rep = Y.plan_text(plan, warns, q["W"], q["H"], info, q["eps"], q["rule"])
-                self.q.put(("lydone", dict(plan=plan, warns=warns, man=man, tm=tm, info=info, em=em, q=q,
-                                           report="\n".join(rep), built=build)))
+                    out["tm"] = tm
+                else:
+                    t0 = time.time()
+
+                    def progress(i, total, shape):
+                        eta = f", осталось {'не более ' if q['auto'] else 'около '} {(time.time() - t0) / i * (total - i) / 60:.0f} мин" if i else ""
+                        self.q.put(("dbstatus", f"FDTD: расчёт {i + 1} из {total}, сетка "
+                                                f"{shape[0]}×{shape[1]}×{shape[2]}{eta}"))
+                    fr = np.linspace(q["f0"], q["f1"], 2 if q["auto"] else q["npts"])
+                    auto = dict(tol=q["tol"], max_points=q["max_points"]) if q["auto"] else None
+                    res = EM.simulate_stack(plan, q["table"], fr, n_c=q["n_c"], wave=q["wave"], W=q["W"], H=q["H"],
+                                            fit=q["fit"], metal=q["mode"] == "metal", T_ns=q["T"],
+                                            field_f=q["ffield"], progress=progress, stop_check=self.em_stop.is_set,
+                                            auto=auto)
+                    fr = res["f"]
+                    kc = np.pi / res["W"] if q["wave"] == "te10" else 0.0
+                    uniform = len({(x["shape"], round(x["f"], 4), round(x["a"], 4)) for x in plan}) == 1
+                    if res["metal"]:
+                        res["ret"] = None
+                    elif uniform:                              # одинаковые слои: ε и μ (Николсон-Росс-Вейр)
+                        res["ret"] = EM.retrieve(fr, res["S11"], res["S21"], res["d"], kc)
+                    else:                                      # разные слои: только ε при μ = 1
+                        axis = 1 if q["wave"] == "te10" else 0
+                        T = sum(x["T_used"] for x in plan)
+                        guess = sum(e * x["T_used"] for e, x in zip(Y.layer_eps(plan, q["eps"], axis), plan)) / T
+                        res["ret"] = EM.fit_eps(fr, res["S11"], res["S21"], res["d"], guess, kc)
+                    out["res"] = res
+                axis = 1 if q["wave"] == "te10" else 0
+                out["eps_l"] = None if q["table"] is None else Y.layer_eps(plan, q["eps"], axis)
+                rep = Y.plan_text(plan, warns, q["W"], q["H"], out["info"],
+                                  None if q["table"] is None else q["eps"], axis)
+                out["report"] = "\n".join(rep)
+                if not build and q["save_db"]:
+                    try:
+                        name = f"ЭМ {q['mat_label']}, слоёв {len(plan)}, {'H10' if q['wave'] == 'te10' else 'плоская'}"
+                        out["rid"] = D.LatticeDB(q["db_root"]).add_em_record(q, plan, res, out["report"], name)
+                    except Exception as e:                           # noqa: BLE001
+                        out["db_error"] = str(e)
+                self.q.put(("lydone", out))
             except ValueError as e:
                 self.q.put(("error", e, ""))
             except Exception as e:                                   # noqa: BLE001
                 self.q.put(("error", e, traceback.format_exc()))
-
         threading.Thread(target=work, daemon=True).start()
+
+    def _ly_say(self, lines):
+        self.ly_txt.configure(state="normal")
+        self.ly_txt.delete("1.0", "end")
+        for line in lines:
+            self.ly_txt.insert("end", line + "\n", "warn" if line.startswith("ВНИМАНИЕ") else ())
+        self.ly_txt.configure(state="disabled")
 
     def _ly_show(self, r):
         self._set_busy(False, "Готово" + (" (есть предупреждения)" if r["warns"] else ""))
-        plan, q, em = r["plan"], r["q"], r["em"]
-        if r["built"]:
-            self.ly_res = r
-            self.btn_lysave.configure(state="normal")
-            self.btn_ly3mf.configure(state="normal")
-        else:
-            self.ly_res = None
-            self.btn_lysave.configure(state="disabled")
-            self.btn_ly3mf.configure(state="disabled")
+        plan, q = r["plan"], r["q"]
         self._ly_refresh(plan=plan)
+        key = json.dumps([q[k] for k in ("layers", "W", "H", "fit", "common", "dmin", "gapmin")])
+        if r["built"]:
+            r["key"] = key
+            self.ly_res = r
+        elif self.ly_res and self.ly_res["key"] != key:
+            self.ly_res = None                                        # модель устарела
+        for btn in (self.btn_lysave, self.btn_ly3mf):
+            btn.configure(state="normal" if self.ly_res else "disabled")
         # 3D
         if r["built"]:
             ax = self.ax_l3
@@ -1440,6 +1556,7 @@ class App(ttk.Frame):
                          fontsize=10)
             self.cv_l3.draw_idle()
         # профиль
+        eps_l = r["eps_l"]
         fig = self.fig_lp
         fig.clear()
         edges = [plan[0]["z0"]] + [x["z1"] for x in plan]
@@ -1450,43 +1567,26 @@ class App(ttk.Frame):
         a1.grid(alpha=0.3)
         a1.set_title("Профиль структуры по толщине (слой 1 - у падающей волны)", fontsize=10)
         a2 = fig.add_subplot(212, sharex=a1)
-        a2.stairs([e.real for e in em["eps"]], edges, color="C1", lw=2)
-        a2.set_ylabel("ε′ эфф. (оценка)", color="C1")
         a2.set_xlabel("z, мм")
-        a2.grid(alpha=0.3)
-        a3 = a2.twinx()
-        a3.stairs([-e.imag for e in em["eps"]], edges, color="C3", lw=1.5, ls="--")
-        a3.set_ylabel("ε″ эфф.", color="C3")
+        if eps_l is None:
+            a2.text(0.5, 0.5, "Задайте материал, чтобы увидеть ε", transform=a2.transAxes, ha="center", color="#777")
+        else:
+            fc = 0.5 * (q["f0"] + q["f1"])
+            a2.stairs([e.real for e in eps_l], edges, color="C1", lw=2)
+            a2.set_ylabel("ε′ (накопление энергии)", color="C1")
+            a2.grid(alpha=0.3)
+            a2.set_title(f"Эффективные ε слоёв с учётом геометрии ячейки, {fc:g} ГГц", fontsize=10)
+            a3 = a2.twinx()
+            a3.stairs([-e.imag for e in eps_l], edges, color="C3", lw=1.5, ls="--")
+            a3.set_ylabel("ε″ (потери, пунктир)", color="C3")
+            a3.set_ylim(bottom=0)
+            fig.tight_layout()
         self.cv_lp.draw_idle()
-        # S-параметры
-        fig = self.fig_ls
-        fig.clear()
-        ax = fig.add_subplot(111)
-        with np.errstate(divide="ignore"):
-            s11 = 20 * np.log10(np.abs(em["S11"]) + 1e-12)
-        ax.plot(em["f"], s11, label="|S11|, дБ" if q["mode"] == "twoport" else "|Γ|, дБ (отражение)")
-        if q["mode"] == "twoport":
-            ax.plot(em["f"], 20 * np.log10(np.abs(em["S21"]) + 1e-12), label="|S21|, дБ")
-        ax.set_xlabel("Частота, ГГц")
-        ax.set_ylabel("дБ")
-        ax.grid(alpha=0.3)
-        ax2 = ax.twinx()
-        ax2.plot(em["f"], em["A"], "k--", label="Поглощение 1−|S11|²" + ("−|S21|²" if q["mode"] == "twoport" else ""))
-        ax2.set_ylim(0, 1)
-        ax2.set_ylabel("Доля поглощённой мощности")
-        h1, l1 = ax.get_legend_handles_labels()
-        h2, l2 = ax2.get_legend_handles_labels()
-        ax.legend(h1 + h2, l1 + l2, fontsize=8, loc="best")
-        ax.set_title("ТММ по эффективной ε слоёв (грубая оценка, " +
-                     ("H10" if q["wave"] == "te10" else "плоская волна") + ")", fontsize=10)
-        self.cv_ls.draw_idle()
-        # отчёт
-        self.ly_txt.configure(state="normal")
-        self.ly_txt.delete("1.0", "end")
-        for line in r["report"].split("\n"):
-            self.ly_txt.insert("end", line + "\n", "warn" if line.startswith("ВНИМАНИЕ") else ())
-        self.ly_txt.configure(state="disabled")
-        self.ly_nb.select(0 if r["built"] else 1)
+        if r["built"]:
+            self._ly_say(r["report"].split("\n"))
+            self.ly_nb.select(0)
+        else:
+            self._em_show(r)
 
     def on_ly_save(self, kind):
         r = self.ly_res
@@ -1518,9 +1618,10 @@ class App(ttk.Frame):
         if not path:
             return
         data = dict(layers=self.layers, W=self.vl_W.get(), H=self.vl_H.get(), common=self.vl_common.get(),
-                    fit=self.vl_fit.get(), eps=self.ve_eps.get(), tan=self.ve_tan.get(), rule=self.ve_rule.get(),
+                    fit=self.vl_fit.get(), rule=self.ve_rule.get(),
                     mode=self.ve_mode.get(), wave=self.ve_wave.get(), f0=self.ve_f0.get(), f1=self.ve_f1.get(),
-                    npts=self.ve_np.get(), wg=self.vl_wg.get())
+                    npts=self.ve_np.get(), wg=self.vl_wg.get(), nc=self.em_nc.get(), T=self.em_T.get(),
+                    ff=self.em_ff.get())
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
         self.v_status.set(f"Стек сохранён: {path}")
@@ -1534,9 +1635,9 @@ class App(ttk.Frame):
                 d = json.load(fh)
             self.layers = [dict(x) for x in d["layers"]]
             for var, key in ((self.vl_W, "W"), (self.vl_H, "H"), (self.vl_common, "common"), (self.vl_fit, "fit"),
-                             (self.ve_eps, "eps"), (self.ve_tan, "tan"), (self.ve_rule, "rule"), (self.ve_mode, "mode"),
+                             (self.ve_rule, "rule"), (self.ve_mode, "mode"),
                              (self.ve_wave, "wave"), (self.ve_f0, "f0"), (self.ve_f1, "f1"), (self.ve_np, "npts"),
-                             (self.vl_wg, "wg")):
+                             (self.vl_wg, "wg"), (self.em_nc, "nc"), (self.em_T, "T"), (self.em_ff, "ff")):
                 if key in d:
                     var.set(d[key])
             self._ly_refresh()
@@ -1945,6 +2046,649 @@ class App(ttk.Frame):
                 self.q.put(("error", e, traceback.format_exc()))
         threading.Thread(target=work, daemon=True).start()
 
+    # -------------------------------------------------------------- раздел «Материал (УНТ)»
+    def _build_material_page(self, page):
+        pw = ttk.PanedWindow(page, orient="horizontal")
+        pw.pack(fill="both", expand=True)
+        lf = ttk.Frame(pw)
+        inner = self._scrollable(lf, 430)
+        pw.add(lf, weight=0)
+
+        def box(title):
+            b = ttk.LabelFrame(inner, text=title, padding=6)
+            b.pack(fill="x", pady=(0, 6))
+            b.columnconfigure(0, weight=1)
+            return b
+
+        # --- 1. таблица
+        b = box("1. Данные материала (сплошной образец)")
+        uf = ttk.Frame(b)
+        uf.grid(row=0, column=0, sticky="ew")
+        ttk.Label(uf, text="Единицы частоты:").pack(side="left")
+        self.mat_unit = tk.StringVar(value="ГГц")
+        cbu = ttk.Combobox(uf, textvariable=self.mat_unit, values=list(MAT.UNITS), state="readonly", width=6)
+        cbu.pack(side="left", padx=(6, 0))
+        cbu.bind("<<ComboboxSelected>>", lambda e: self._mat_unit_changed())
+        tf = ttk.Frame(b)
+        tf.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.mat_tree = ttk.Treeview(tf, columns=("f", "e1", "e2"), show="headings", height=11, selectmode="extended")
+        for c_, w_ in (("f", 150), ("e1", 100), ("e2", 100)):
+            self.mat_tree.column(c_, width=w_, anchor="e")
+        self.mat_tree.heading("e1", text="ε′")
+        self.mat_tree.heading("e2", text="ε″")
+        ts = ttk.Scrollbar(tf, orient="vertical", command=self.mat_tree.yview)
+        self.mat_tree.configure(yscrollcommand=ts.set)
+        self.mat_tree.pack(side="left", fill="both", expand=True)
+        ts.pack(side="left", fill="y")
+        self.mat_tree.bind("<Double-1>", self._mat_dbl)
+        self.mat_tree.bind("<Control-v>", lambda e: self._mat_paste())
+        bf = ttk.Frame(b)
+        bf.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        for i, (txt, cmd) in enumerate((("Импорт xlsx/CSV…", self._mat_import), ("Вставить из буфера", self._mat_paste),
+                                        ("Добавить строку", self._mat_add_row), ("Удалить строки", self._mat_del_rows),
+                                        ("Очистить таблицу", self._mat_clear))):
+            ttk.Button(bf, text=txt, command=cmd).grid(row=i // 2, column=i % 2, sticky="ew", padx=1, pady=1)
+        bf.columnconfigure(0, weight=1)
+        bf.columnconfigure(1, weight=1)
+        ttk.Label(b, text="Двойной щелчок по ячейке - правка; Ctrl+V - вставка столбцов из Excel. Единицы частоты при "
+                          "импорте и вставке определяются автоматически (можно изменить в списке).",
+                  foreground="#777", wraplength=400).grid(row=3, column=0, sticky="w", pady=(4, 0))
+
+        # --- 2. использование
+        b = box("2. Использование")
+        ttk.Label(b, textvariable=self.mat_active_var, foreground="#333", wraplength=400).grid(row=0, column=0, sticky="w")
+        ttk.Button(b, text="Сохранить в библиотеку…", command=self._mat_save).grid(row=2, column=0, sticky="ew")
+        ttk.Label(b, text="Все расчёты берут ε′ и ε″ прямо из таблицы; между точками - линейная интерполяция.",
+                  foreground="#777", wraplength=400).grid(row=3, column=0, sticky="w")
+
+        # --- 3. библиотека
+        b = box("3. Библиотека материалов")
+        lbf = ttk.Frame(b)
+        lbf.grid(row=0, column=0, sticky="ew")
+        self.mat_lb = tk.Listbox(lbf, height=6, exportselection=False, selectmode="extended")
+        self.mat_lb.pack(side="left", fill="both", expand=True)
+        bf = ttk.Frame(b)
+        bf.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        ttk.Button(bf, text="Применить для ЭМ-анализа", command=self._mat_load).pack(side="left", expand=True, fill="x", padx=1)
+        ttk.Button(bf, text="Удалить", command=self._mat_delete).pack(side="left", expand=True, fill="x", padx=1)
+
+        # --- правая часть
+        rf = ttk.Frame(pw, padding=(6, 6, 6, 6))
+        pw.add(rf, weight=1)
+        nb = ttk.Notebook(rf)
+        nb.pack(fill="both", expand=True)
+        self.nb_mat = nb
+        t = ttk.Frame(nb)
+        nb.add(t, text="Свойства")
+        self.fig_mat = Figure(figsize=(7, 5), dpi=100)
+        self.cv_mat = FigureCanvasTkAgg(self.fig_mat, master=t)
+        self.cv_mat.get_tk_widget().pack(fill="both", expand=True)
+        NavigationToolbar2Tk(self.cv_mat, t).update()
+        t = ttk.Frame(nb)
+        nb.add(t, text="Отчёт")
+        self.mat_txt = tk.Text(t, wrap="word", font=("Consolas" if sys.platform.startswith("win") else "Courier", 10),
+                               padx=8, pady=8, state="disabled")
+        sb = ttk.Scrollbar(t, command=self.mat_txt.yview)
+        self.mat_txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.mat_txt.pack(side="left", fill="both", expand=True)
+        self.mat_txt.tag_configure("warn", foreground="#b00020")
+        self._mat_render()
+        self._mat_refresh()
+        self._mat_update()
+
+    # --- таблица (модель: self.mat_rows - список [f, ε′, ε″] в выбранных единицах частоты)
+    def _mat_say(self, lines):
+        self.mat_txt.configure(state="normal")
+        self.mat_txt.delete("1.0", "end")
+        for line in lines:
+            self.mat_txt.insert("end", line + "\n", "warn" if line.startswith("ВНИМАНИЕ") else ())
+        self.mat_txt.configure(state="disabled")
+
+    def _mat_render(self, select=None):
+        self.mat_tree.heading("f", text=f"Частота, {self.mat_unit.get()}")
+        self.mat_tree.delete(*self.mat_tree.get_children())
+        for i, row in enumerate(self.mat_rows):
+            self.mat_tree.insert("", "end", iid=str(i), values=tuple("" if v is None else f"{v:g}" for v in row))
+        if select is not None and 0 <= select < len(self.mat_rows):
+            self.mat_tree.selection_set(str(select))
+
+    def _mat_set_rows(self, f_raw, e1, e2, unit=None):
+        if unit:
+            self.mat_unit.set(unit)
+        self.mat_rows = [[float(a), float(b), float(c)] for a, b, c in zip(f_raw, e1, e2)]
+        self._mat_render()
+
+    def _mat_arrays(self):
+        rows = [r for r in self.mat_rows if all(v is not None for v in r) and r[0] > 0]
+        if not rows:
+            raise ValueError("Таблица пуста: импортируйте файл, вставьте данные (Ctrl+V) или добавьте строки.")
+        a = np.array(rows, float)
+        a = a[np.argsort(a[:, 0])]
+        return a[:, 0] * MAT.UNITS[self.mat_unit.get()], a[:, 1], np.abs(a[:, 2])
+
+    def _mat_unit_changed(self):
+        self._mat_render()
+        self._mat_update()
+
+    def _mat_dbl(self, ev):
+        tree = self.mat_tree
+        try:
+            item = tree.identify_row(ev.y)
+            col = tree.identify_column(ev.x)
+            if not item or not col:
+                return
+            ci, ri = int(col[1:]) - 1, int(item)
+            x, y, w, h = tree.bbox(item, col)
+        except Exception:                                            # noqa: BLE001
+            return
+        cur = self.mat_rows[ri][ci]
+        var = tk.StringVar(value="" if cur is None else f"{cur:g}")
+        e = ttk.Entry(tree, textvariable=var)
+        e.place(x=x, y=y, width=w, height=h)
+        e.focus_set()
+        done = {"v": False}
+
+        def commit(_=None):
+            if done["v"]:
+                return
+            done["v"] = True
+            try:
+                val = float(var.get().replace(",", "."))
+            except ValueError:
+                val = None
+            self.mat_rows[ri][ci] = val
+            e.destroy()
+            self._mat_render(select=ri)
+            self._mat_update()
+        e.bind("<Return>", commit)
+        e.bind("<FocusOut>", commit)
+        e.bind("<Escape>", lambda _e: (done.update(v=True), e.destroy()))
+
+    def _mat_add_row(self):
+        self.mat_rows.append([None, None, None])
+        self._mat_render(select=len(self.mat_rows) - 1)
+
+    def _mat_del_rows(self):
+        sel = sorted((int(i) for i in self.mat_tree.selection()), reverse=True)
+        for i in sel:
+            if 0 <= i < len(self.mat_rows):
+                del self.mat_rows[i]
+        self._mat_render()
+        self._mat_update()
+
+    def _mat_clear(self):
+        self.mat_rows = []
+        self.mat_hint = (None, None)
+        self.mat_notes = []
+        self._mat_render()
+        self._mat_update()
+
+    def _mat_import(self):
+        path = filedialog.askopenfilename(filetypes=[("Excel и текст", "*.xlsx *.xlsm *.csv *.txt *.dat"),
+                                                     ("Все файлы", "*.*")])
+        if not path:
+            return
+        try:
+            d = MAT.read_file(path)
+        except Exception as e:                                       # noqa: BLE001
+            messagebox.showerror("Импорт", f"Не удалось прочитать файл: {e}")
+            return
+        self._mat_set_rows(d["f_raw"], d["e1"], d["e2"], d["unit"])
+        self.mat_hint = (d["name_hint"], d["wt_hint"])
+        self.mat_label = d["name_hint"]
+        self.mat_notes = list(d["notes"])
+        self.v_status.set(f"Импортировано точек: {len(d['f_raw'])}; единицы частоты определены как {d['unit']}")
+        self._mat_update()
+
+    def _mat_paste(self):
+        try:
+            txt = self.clipboard_get()
+            f, e1, e2 = MAT.parse_rows(txt)
+        except Exception as e:                                       # noqa: BLE001
+            messagebox.showerror("Вставка", f"В буфере не найдено данных (частота, ε′, ε″): {e}")
+            return
+        self._mat_set_rows(f, e1, e2, MAT.detect_unit(f))
+        self.mat_label = "таблица из буфера"
+        self.mat_notes = []
+        self.v_status.set(f"Вставлено строк: {len(f)}; единицы частоты определены как {self.mat_unit.get()}")
+        self._mat_update()
+
+    # --- расчёт и отображение
+    def _ly_pick_material(self):
+        it = self.mat_lib.get(self.vl_mat.get())
+        if it:
+            self._mat_apply(it)
+
+    def _mat_apply(self, it):
+        """Материал из библиотеки -> таблица (правки в таблице библиотеку не меняют)."""
+        self._mat_set_rows(it["f"], it["e1"], it["e2"], "ГГц")
+        self.mat_label = it["name"]
+        self.mat_hint = (it["name"], None)
+        self.mat_notes = []
+        self.vl_mat.set(it["name"]) if hasattr(self, "vl_mat") else None
+        self._mat_update()
+
+    def _mat_at(self, freqs):
+        """(таблица, ε′, σ) на частотах freqs, ГГц, по таблице материала."""
+        table = self._mat_arrays()
+        return (table, *EM.material_at(table, freqs))
+
+    def _mat_update(self):
+        fig = self.fig_mat
+        fig.clear()
+        fig.set_layout_engine("constrained")
+        try:
+            f, e1, e2 = self._mat_arrays()
+        except ValueError as e:
+            ax = fig.add_subplot(111)
+            ax.text(0.5, 0.5, str(e), ha="center", va="center", color="#777", wrap=True)
+            ax.set_axis_off()
+            self.cv_mat.draw_idle()
+            self._mat_say([str(e)])
+            self.mat_active_var.set("Материал не задан: заполните таблицу в разделе «Материал (УНТ)»")
+            return
+        sigma = EM.material_at((f, e1, e2), f)[1]
+        it = self.mat_lib.get(self.mat_label)
+        if hasattr(self, "vl_mat"):
+            same = it is not None and len(it["f"]) == len(f) and all(np.allclose(x, y) for x, y in
+                                                                     ((it["f"], f), (it["e1"], e1), (it["e2"], e2)))
+            self.vl_mat.set(self.mat_label if same else MAT_TABLE)
+        a1, a2 = fig.subplots(1, 2)
+        a1.plot(f, e1, "o-", ms=3, label="ε′")
+        a1.plot(f, e2, "s-", ms=3, label="ε″")
+        a1.set_title("Данные таблицы", fontsize=9)
+        a1.legend(fontsize=7)
+        a2.plot(f, sigma, "o-", ms=3)
+        a2.set_title("σ = 2πf·ε0·ε″, См/м", fontsize=9)
+        for ax in (a1, a2):
+            ax.set_xlabel("Частота, ГГц")
+            ax.grid(alpha=0.3)
+        fig.suptitle(self.mat_label, fontsize=10)
+        self.cv_mat.draw_idle()
+        info = f"Материал: {self.mat_label}; {len(f)} точек, {f[0]:g}-{f[-1]:g} ГГц"
+        self.mat_active_var.set(info)
+        lines = [info, "", "f, ГГц      ε′        ε″      tg δ    σ, См/м"]
+        lines += [f"{a:7.3f}{b:9.3f}{c:10.3f}{c / b if b else 0:10.3f}{d:10.3f}" for a, b, c, d in zip(f, e1, e2, sigma)]
+        if self.mat_notes:
+            lines += [""] + ["ВНИМАНИЕ: " + n for n in self.mat_notes]
+        self._mat_say(lines)
+
+    def _mat_refresh(self):
+        self.mat_lb.delete(0, "end")
+        for it in self.mat_lib.sorted_items():
+            self.mat_lb.insert("end", f"{it['name']} ({len(it['f'])} точек)")
+
+    def _mat_selected(self):
+        items = self.mat_lib.sorted_items()
+        return [items[i] for i in self.mat_lb.curselection() if 0 <= i < len(items)]
+
+    def _mat_save(self):
+        try:
+            f, e1, e2 = self._mat_arrays()
+        except ValueError as e:
+            messagebox.showerror("Материал", str(e))
+            return
+        dlg = tk.Toplevel(self.master)
+        dlg.title("Сохранить материал в библиотеку")
+        dlg.transient(self.master)
+        dlg.geometry("430x250")
+        fr = ttk.Frame(dlg, padding=10)
+        fr.pack(fill="both", expand=True)
+        v_name = tk.StringVar(value=self.mat_hint[0] or "")
+        v_notes = tk.StringVar(value="")
+        ttk.Label(fr, text="Название материала").pack(anchor="w")
+        ttk.Entry(fr, textvariable=v_name).pack(fill="x", pady=(0, 6))
+        ttk.Label(fr, text="Заметка (смола, партия, условия измерения)").pack(anchor="w")
+        ttk.Entry(fr, textvariable=v_notes).pack(fill="x", pady=(0, 8))
+
+        def go():
+            try:
+                self.mat_lib.add(v_name.get(), None, f, e1, e2, v_notes.get())
+            except ValueError as e:
+                messagebox.showerror("Материал", str(e), parent=dlg)
+                return
+            self.mat_label = v_name.get().strip()
+            self.mat_hint = (self.mat_label, None)
+            dlg.destroy()
+            self._mat_refresh()
+            self._mat_update()
+            self.v_status.set(f"Материал «{self.mat_label}» сохранён в библиотеку")
+        ttk.Button(fr, text="Сохранить", command=go).pack(fill="x", ipady=3)
+
+    def _mat_load(self):
+        sel = self._mat_selected()
+        if not sel:
+            messagebox.showinfo("Материал", "Выберите материал в библиотеке")
+            return
+        self._mat_apply(sel[0])
+
+    def _mat_delete(self):
+        sel = self._mat_selected()
+        if sel and messagebox.askyesno("Материал", "Удалить выбранные материалы из библиотеки?"):
+            for it in sel:
+                self.mat_lib.delete(it["name"])
+            self._mat_refresh()
+
+    # -------------------------------------------------------------- ЭМ-расчёт многослойной структуры
+    def on_em_check(self):
+        if self.busy:
+            return
+        self.em_stop.clear()
+        self._set_busy(True, "Проверка решателя…")
+
+        def work():
+            try:
+                fr = np.linspace(8.2, 12.4, 9)
+                plan = [dict(shape="cross_box", s=1.0, a=3.0, T_used=6.0)]        # s = a: сплошной материал
+                r = EM.simulate_stack(plan, ([8.0, 12.5], [4.0, 4.0], [0.0, 0.0]), fr, n_c=12, T_ns=3.0,
+                                      stop_check=self.em_stop.is_set)
+                S11a, S21a = EM.analytic_slab(fr, 4.0, r["d"])
+                e11 = float(np.nanmax(np.abs(np.abs(r["S11"]) - np.abs(S11a))))
+                e21 = float(np.nanmax(np.abs(np.abs(r["S21"]) - np.abs(S21a))))
+                ph = float(np.nanmax(np.abs(np.degrees(np.angle(r["S21"] / S21a)))))
+                en = float(np.nanmax(np.abs(np.abs(r["S11"]) ** 2 + np.abs(r["S21"]) ** 2 - 1)))
+                ret = EM.retrieve(fr, r["S11"], r["S21"], r["d"])
+                lines = ["ПРОВЕРКА РЕШАТЕЛЯ: однородный диэлектрический слой ε = 4, толщина 6 мм, 8,2-12,4 ГГц",
+                         f"Макс. отклонение |S11| от аналитики: {e11:.4f}",
+                         f"Макс. отклонение |S21| от аналитики: {e21:.4f}",
+                         f"Макс. отклонение фазы S21: {ph:.2f}°",
+                         f"Закон сохранения энергии (|S11|²+|S21|²−1): {en:.4f}",
+                         f"Извлечённые ε′ = {ret['eps'].real.mean():.3f} (должно быть 4), "
+                         f"μ′ = {ret['mu'].real.mean():.3f} (должно быть 1)"]
+                self.q.put(("emcheck", lines))
+            except Exception as e:                                   # noqa: BLE001
+                self.q.put(("error", e, traceback.format_exc()))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _em_show(self, r):
+        self.em_res = r
+        res, q, plan = r["res"], r["q"], r["plan"]
+        f, S11, S21, A, ret = res["f"], res["S11"], res["S21"], res["A"], res["ret"]
+        metal = res["metal"]
+        wave = "H10 в волноводе" if res["wave"] == "te10" else "плоская волна"
+        fig = self.fig_ls
+        fig.clear()
+        ax = fig.add_subplot(111)
+        db = lambda x: 20 * np.log10(np.abs(x) + 1e-12)
+        ax.plot(f, db(S11), "o-", ms=3, label="|Γ|, дБ (отражение)" if metal else "|S11|, дБ")
+        if not metal:
+            ax.plot(f, db(S21), "o-", ms=3, label="|S21|, дБ")
+        ax.set_xlabel("Частота, ГГц")
+        ax.set_ylabel("дБ")
+        ax.grid(alpha=0.3)
+        ax2 = ax.twinx()
+        ax2.plot(f, A, "k--", label="Поглощение")
+        ax2.set_ylim(0, 1)
+        ax2.set_ylabel("Доля поглощённой мощности")
+        h1, l1 = ax.get_legend_handles_labels()
+        h2, l2 = ax2.get_legend_handles_labels()
+        ax.legend(h1 + h2, l1 + l2, fontsize=8, loc="best")
+        ax.set_title(f"FDTD по геометрии стека, {wave}" + (", за образцом металл" if metal else ""), fontsize=10)
+        self.cv_ls.draw_idle()
+
+        fig = self.fig_emp
+        fig.clear()
+        good = None
+        if ret is None:
+            ax = fig.add_subplot(111)
+            ax.text(0.5, 0.5, "С металлической стенкой S21 нет:\nэффективные ε и μ не определяются", ha="center",
+                    va="center", color="#777")
+            ax.set_axis_off()
+        elif "mu" not in ret:
+            axs = fig.subplots(3, 1, sharex=True)
+            good = ret["ok"] & (ret["eps"].imag <= 1e-3)
+            for ax_, val, ttl in ((axs[0], ret["eps"].real, "ε′ эквивалентная (μ = 1)"),
+                                  (axs[1], -ret["eps"].imag, "ε″ эквивалентная (μ = 1)")):
+                ax_.plot(f, val, "-", color="0.8", lw=0.8)
+                ax_.plot(f[good], val[good], "o", ms=3)
+                ax_.plot(f[~good], val[~good], "x", color="0.5", ms=4)
+                ax_.set_title(ttl, fontsize=10)
+            axs[2].plot(f, np.abs(S11), "o-", ms=3, label="|S11| структуры (FDTD)")
+            axs[2].plot(f, np.abs(ret["S11_model"]), "s--", ms=3, label="|S11| однородного слоя с этой ε")
+            axs[2].set_title("Заменяет ли структуру один слой", fontsize=10)
+            axs[2].set_xlabel("Частота, ГГц")
+            axs[2].legend(fontsize=7)
+            for ax_ in axs:
+                ax_.grid(alpha=0.3)
+            fig.suptitle("Слои различаются: ε подобрана по S21 при μ = 1 (крестики - ненадёжно)", fontsize=9)
+        else:
+            axs = fig.subplots(2, 2, sharex=True)
+            good = (np.abs(S21) > 0.02) & ~ret["branch_warn"]
+            for ax_, val, ttl in ((axs[0, 0], ret["eps"].real, "ε′ эфф."), (axs[0, 1], -ret["eps"].imag, "ε″ эфф."),
+                                  (axs[1, 0], ret["mu"].real, "μ′ эфф."), (axs[1, 1], -ret["mu"].imag, "μ″ эфф.")):
+                ax_.plot(f, val, "-", color="0.8", lw=0.8)
+                ax_.plot(f[good], val[good], "o", ms=3)
+                ax_.plot(f[~good], val[~good], "x", color="0.5", ms=4)
+                ax_.set_title(ttl, fontsize=10)
+                ax_.grid(alpha=0.3)
+            axs[1, 0].set_xlabel("Частота, ГГц")
+            axs[1, 1].set_xlabel("Частота, ГГц")
+            fig.suptitle("Весь стек как один эквивалентный слой (крестики - ненадёжно)", fontsize=9)
+        self.cv_emp.draw_idle()
+
+        lines = r["report"].split("\n") + ["", "ЭМ-РАСЧЁТ (FDTD по реальной геометрии)",
+                 f"Материал: {q['mat_label']}; ε′(f), ε″(f) из таблицы",
+                 f"Режим: {wave}" + (", металлическая стенка за образцом" if metal else ", образец в линии"),
+                 f"Сетка {res['nx']}×{res['ny']}×{res['nz']}, шаг {res['dx']:.3f}×{res['dy']:.3f}×{res['dz']:.3f} мм, "
+                 f"до {res['steps']} шагов", ""]
+        if res["auto"]:
+            a_ = res["auto"]
+            lines.append(f"Автовыбор частот: {a_['points']} точек, допуск {a_['tol']:g}")
+            if not a_["converged"]:
+                lines.append("ВНИМАНИЕ: допуск не достигнут - увеличьте макс. число точек")
+        if "rid" in r:
+            lines.append(f"Расчёт сохранён в базу данных: запись {r['rid']}")
+            self._db_refresh()
+        if "db_error" in r:
+            lines.append("ВНИМАНИЕ: расчёт не сохранён в базу: " + r["db_error"])
+        off = max(abs(round(x["T_used"] / res["dz"]) * res["dz"] / x["T_used"] - 1) for x in plan)
+        if off > 0.02:
+            lines.append(f"ВНИМАНИЕ: толщина слоя на сетке отличается до {off * 100:.0f} % (шаг {res['dz']:.3f} мм) - "
+                         "увеличьте число ячеек")
+        lines.append("f, ГГц    |S11|   |S21|   поглощение")
+        lines += [f"{a:7.3f}{abs(b):8.3f}{abs(c):8.3f}{d:9.3f}" for a, b, c, d in zip(f, S11, S21, A)]
+        cells = min((x["feat_mm"] for x in plan if x["shape"] != Y.SOLID), default=1e9) / max(res["dx"], res["dy"], res["dz"])
+        if cells < 3:
+            lines.append(f"ВНИМАНИЕ: на самую тонкую стойку приходится {cells:.1f} ячейки сетки - увеличьте число "
+                         "ячеек и сравните результаты")
+        if res["not_decayed"]:
+            lines.append("ВНИМАНИЕ: поле не успело затухнуть на частотах "
+                         + ", ".join(f"{x:g}" for x in res["not_decayed"]) + " ГГц - увеличьте макс. время")
+        if good is not None and (~good).any():
+            lines.append("ВНИМАНИЕ: на части частот извлечение эффективных параметров ненадёжно (крестики); "
+                         "S-параметры от этого не зависят")
+        if ret is not None and "mu" not in ret:
+            worst = float(ret["err"].max())
+            lines.append(f"Эквивалентная ε всего стека при μ = 1 (по S21); расхождение S11 с однородным слоем "
+                         f"до {worst:.3f}")
+            if worst > 0.05:
+                lines.append("ВНИМАНИЕ: стек нельзя заменить одним однородным слоем - эквивалентную ε не используйте "
+                             "как свойство материала")
+        if res["wave"] == "te10" and f.max() > EM.C / res["W"]:
+            lines.append("ВНИМАНИЕ: выше отсечки H20 часть мощности может уходить в высшие типы волн; она входит "
+                         "в «поглощение»")
+        if "fields" in res:
+            fl = res["fields"]
+            lines += ["", f"ПОЛЯ на {fl['f']:g} ГГц (амплитуда падающей волны 1 В/м):",
+                      f"  Джоулевы потери в расчётной области: {fl['P_total']:.3e} Вт",
+                      "  Средняя сила Лоренца (Fx, Fy, Fz): " + ", ".join(f"{x:.2e}" for x in fl["F_total"]) + " Н",
+                      f"  Максимумы: |E| = {fl['Emag'].max():.2f} В/м, |J| = {fl['Jmag'].max():.2f} А/м², "
+                      f"|H| = {fl['Hmag'].max():.2e} А/м"]
+            self.em_idx.set("0")
+        self._ly_say(lines)
+        self._em_draw_fields()
+        self.ly_nb.select(2)
+
+    def _em_step(self, step):
+        self.em_map = (self.em_map + step) % len(EM_MAPS)
+        self.v_map_name.set(f"{EM_MAPS[self.em_map][1]}   ({self.em_map + 1} из {len(EM_MAPS)})")
+        self._em_draw_fields()
+
+    def _em_draw_fields(self):
+        fig = self.fig_emf
+        fig.clear()
+        fig.set_layout_engine("constrained")
+        if not self.em_res or "fields" not in self.em_res["res"]:
+            ax = fig.add_subplot(111)
+            ax.text(0.5, 0.5, "Включите «Считать поля…» и нажмите «Рассчитать план слоёв и ЭМ»", ha="center", va="center", color="#777")
+            ax.set_axis_off()
+            self.cv_emf.draw_idle()
+            return
+        res = self.em_res["res"]
+        fl = res["fields"]
+        occ = res["occ"]
+        nx, ny, nz = fl["Emag"].shape
+        dx, dy, dz = fl["dx"], fl["dy"], fl["dz"]
+        plane = (self.em_plane.get() or "XZ")[:2]
+        try:
+            k = int(float(self.em_idx.get()))
+        except (ValueError, TypeError):
+            k = 0
+        plan = self.em_res["plan"]
+        q = self.em_res["q"]
+        W, H = q["W"], q["H"]
+        # поперечное сечение образца W x H: в режиме плоской волны период повторяется, в H10 это вся область
+        ix = np.arange(max(1, int(round(W / dx)))) % nx
+        iy = np.arange(max(1, int(round(H / dy)))) % ny
+        period = max((x["a"] for x in plan if x["shape"] != Y.SOLID), default=None)
+        full = self.v_map_full.get() or period is None
+        x0 = y0 = 0.0
+        if not full:                                       # 2 ячейки; в H10 - из середины сечения
+            cx, cy = min(len(ix), int(round(2 * period / dx))), min(len(iy), int(round(2 * period / dy)))
+            sx, sy = ((len(ix) - cx) // 2, (len(iy) - cy) // 2) if res["wave"] == "te10" else (0, 0)
+            ix, iy = ix[sx:sx + cx], iy[sy:sy + cy]
+            x0, y0 = sx * dx, sy * dy
+        Wd, Hd, T = len(ix) * dx, len(iy) * dy, nz * dz
+        total = sum(x["T_used"] for x in plan)
+        bounds = np.cumsum([0.0] + [x["T_used"] for x in plan]) * T / total
+        along_z = plane != "XY"
+        if plane == "XZ":
+            k = min(max(k, 0), ny - 1)
+            sl = lambda A: A[:, k, :][ix, :]                # [поперёк, z]
+            hlab, vlab, iv, ih, extent = "z (толщина), мм", "x, мм", 0, 2, (0, T, x0, x0 + Wd)
+        elif plane == "YZ":
+            k = min(max(k, 0), nx - 1)
+            sl = lambda A: A[k, :, :][iy, :]
+            hlab, vlab, iv, ih, extent = "z (толщина), мм", "y, мм", 1, 2, (0, T, y0, y0 + Hd)
+        else:
+            k = min(max(k, 0), nz - 1)
+            sl = lambda A: A[:, :, k][np.ix_(ix, iy)].T      # [y, x]
+            hlab, vlab, iv, ih, extent = "x, мм", "y, мм", 1, 0, (x0, x0 + Wd, y0, y0 + Hd)
+        self.em_idx.set(str(k))
+        ax = fig.add_subplot(111)
+        occ2 = sl(occ).astype(float)
+        rows, cols = occ2.shape
+        xs = extent[0] + (np.arange(cols) + 0.5) * (extent[1] - extent[0]) / cols
+        ys = extent[2] + (np.arange(rows) + 0.5) * (extent[3] - extent[2]) / rows
+
+        def decorate(ax):
+            if not along_z:
+                return
+            for z in bounds[1:-1]:
+                ax.axvline(z, color="red", lw=0.9, ls="--")
+            for i, (a_, b_) in enumerate(zip(bounds[:-1], bounds[1:]), 1):
+                ax.text(0.5 * (a_ + b_), extent[3] - 0.02 * (extent[3] - extent[2]), str(i), color="red", ha="center", va="top", fontsize=8)
+            right = T
+            if res["metal"]:
+                mw = 0.06 * T
+                ax.add_patch(matplotlib.patches.Rectangle((T, extent[2]), mw, extent[3] - extent[2], facecolor="0.6", edgecolor="k",
+                                                          hatch="///"))
+                ax.text(T + mw / 2, 0.5 * (extent[2] + extent[3]), "металл", rotation=90, ha="center", va="center", fontsize=7)
+                right = T + mw
+            ax.set_xlim(0, right)
+
+        key, title, cmap, vkey = EM_MAPS[self.em_map]
+        data = occ2 if key == "struct" else sl(fl[key])
+        kw = dict(vmin=0, vmax=1) if key == "struct" else {}
+        im = ax.imshow(data, origin="lower", extent=extent, cmap=cmap, aspect="equal", **kw)
+        if key != "struct" and occ2.min() < 0.5 < occ2.max():
+            ax.contour(xs, ys, occ2, levels=[0.5], colors="w", linewidths=0.8)
+        if vkey:
+            u, v = sl(fl[vkey][ih]), sl(fl[vkey][iv])
+            m = np.hypot(u, v)
+            if m.max() > 0:
+                st = (slice(None, None, max(1, rows // 25)), slice(None, None, max(1, cols // 35)))
+                X, Y_ = np.meshgrid(xs, ys)
+                ok = m[st] > 0.05 * m.max()
+                ax.quiver(X[st][ok], Y_[st][ok], u[st][ok], v[st][ok], color="w", angles="xy",
+                          scale=m.max() * 30, width=0.002)
+        ax.set_title(title, fontsize=11)
+        ax.set_xlabel(hlab)
+        ax.set_ylabel(vlab)
+        decorate(ax)
+        if key != "struct":
+            fig.colorbar(im, ax=ax, shrink=0.8)
+        where = f"номер {k}" if along_z else f"z = {(k + 0.5) * dz:.2f} мм, слой {int(np.searchsorted(bounds, (k + 0.5) * dz))}"
+        note = ("; поперёк показаны 2 ячейки" if not full else
+                "" if res["wave"] == "te10" else "; поперёк образца период повторён")
+        head = "Падающая волна слева → слой 1 … последний справа. " if along_z else ""
+        pol = "Ey (H10)" if res["wave"] == "te10" else "Ex"
+        fig.suptitle(f"{head}\nСрез {plane}, {where}, {fl['f']:g} ГГц, 1 В/м, поляризация {pol}{note}", fontsize=9)
+        self.cv_emf.draw_idle()
+
+    def on_em_export(self):
+        if not self.em_res:
+            messagebox.showinfo("Данные", "Сначала выполните расчёт")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile="em_stack.xlsx",
+                                            filetypes=[("Excel (с картами полей)", "*.xlsx"),
+                                                       ("CSV (только спектры)", "*.csv")])
+        if not path:
+            return
+        try:
+            self._em_write(path)
+        except Exception as e:                                       # noqa: BLE001
+            messagebox.showerror("Экспорт", str(e))
+            return
+        self.v_status.set(f"Данные сохранены: {path}")
+
+    def _em_write(self, path):
+        res, plan = self.em_res["res"], self.em_res["plan"]
+        ret = res["ret"]
+        rows = [["f_GHz", "S11_abs", "S11_deg", "S21_abs", "S21_deg", "absorption", "eps_re", "eps_im",
+                 "mu_re", "mu_im", "material_eps_re", "material_sigma_S_m"]]
+        for i, fq in enumerate(res["f"]):
+            a, b = res["S11"][i], res["S21"][i]
+            em = ["", "", "", ""] if ret is None else [float(x) for x in (
+                ret["eps"][i].real, ret["eps"][i].imag,
+                *((ret["mu"][i].real, ret["mu"][i].imag) if "mu" in ret else (1.0, 0.0)))]
+            rows.append([float(fq), float(abs(a)), float(np.degrees(np.angle(a))), float(abs(b)),
+                         float(np.degrees(np.angle(b))), float(res["A"][i]), *em,
+                         float(res["eps_f"][i]), float(res["sigma_f"][i])])
+        if path.lower().endswith(".csv"):
+            with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+                csv.writer(fh, delimiter=";").writerows(rows)
+            return
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Спектры"
+        for r in rows:
+            ws.append(r)
+        ws.append(["eps/mu: " + ("not defined (metal backing)" if ret is None else
+                                 "Nicolson-Ross-Weir" if "mu" in ret else "eps fitted to S21 with mu = 1")])
+        ws = wb.create_sheet("Слои")
+        ws.append(["layer", "shape", "f", "a_mm", "thickness_mm"])
+        for ly in plan:
+            ws.append([ly["i"], L.SHAPE_RU[ly["shape"]], float(ly["f"]), float(ly["a"]), float(ly["T_used"])])
+        if "fields" in res:
+            fl = res["fields"]
+            plane = (self.em_plane.get() or "XZ")[:2]
+            ax = {"XZ": 1, "YZ": 0, "XY": 2}[plane]
+            k = min(max(int(float(self.em_idx.get() or 0)), 0), fl["Emag"].shape[ax] - 1)
+            h, v = [i for i in range(3) if i != ax]
+            step = (fl["dx"], fl["dy"], fl["dz"])
+            for key, title in (("Emag", "E_V_m"), ("Hmag", "H_A_m"), ("Jmag", "J_A_m2"), ("loss", "loss_W_m3"),
+                               ("fmag", "force_N_m3")):
+                data = np.take(fl[key], k, axis=ax)                   # [h, v]
+                ws = wb.create_sheet(title)
+                ws.append([f"{fl['f']:g} GHz, {plane} #{k}; columns {'xyz'[h]}_mm, rows {'xyz'[v]}_mm"])
+                ws.append([""] + [float((i + 0.5) * step[h]) for i in range(data.shape[0])])
+                for j in range(data.shape[1]):
+                    ws.append([float((j + 0.5) * step[v])] + [float(x) for x in data[:, j]])
+        wb.save(path)
+
     # -------------------------------------------------------------- база данных
     def _db(self):
         return D.LatticeDB(self.db_root)
@@ -1993,7 +2737,7 @@ class App(ttk.Frame):
         self.db_txt.configure(state="disabled")
         kinds = {"preview": "3D-модель", "mc_voxels": "Монте-Карло: воксели", "mc_convergence": "Монте-Карло: сходимость",
                  "strength_vm_map": "Прочность: карта напряжений", "strength_polar_E": "Прочность: E по направлениям",
-                 "strength_curves": "Прочность: E, σ от f"}
+                 "strength_curves": "Прочность: E, σ от f", "em_spectrum": "ЭМ: спектры"}
         self._db_img_paths = {}
         for f in rec["files"]:
             if f["kind"] in kinds and f["path"].endswith(".png"):
@@ -2028,6 +2772,27 @@ class App(ttk.Frame):
         else:
             subprocess.Popen(["xdg-open", folder])
 
+    def _db_load_stack(self, p):
+        """Параметры ЭМ-расчёта из базы -> вкладка «Многослойная структура» и таблица материала."""
+        if any(L.is_voxel(x["shape"]) and x["shape"][4:] not in L.VOXEL_SHAPES for x in p["layers"]):
+            messagebox.showerror("База данных", "Воксельной формы из этой записи нет в библиотеке форм "
+                                                "(она сохранена в data.json записи)")
+            return
+        self.layers = [dict(x) for x in p["layers"]]
+        self._mat_set_rows(*p["table"], "ГГц")
+        self.mat_label, self.mat_notes = p["mat_label"], []
+        self._mat_update()
+        for var, key in ((self.vl_W, "W"), (self.vl_H, "H"), (self.ve_f0, "f0"), (self.ve_f1, "f1"),
+                         (self.ve_np, "npts"), (self.em_nc, "n_c"), (self.em_T, "T"), (self.v_tol, "tol"),
+                         (self.v_maxp, "max_points")):
+            var.set(f"{p[key]:g}")
+        self.vl_common.set(p["common"]); self.vl_fit.set(p["fit"]); self.v_auto_f.set(p["auto"])
+        self.v_dmin.set(f"{p['dmin']:g}"); self.v_gap.set(f"{p['gapmin']:g}")
+        self.ve_mode.set("Образец в линии: S11, S21" if p["mode"] == "twoport" else "Металлическая стенка за образцом")
+        self.ve_wave.set("H10 в волноводе" if p["wave"] == "te10" else "Плоская волна (нормально)")
+        self._ly_refresh()
+        self.top.select(self.pg_ly)
+
     def _db_load_params(self):
         rid = self._db_sel_id()
         if rid is None:
@@ -2035,6 +2800,9 @@ class App(ttk.Frame):
             return
         rec = self._db().get_record(rid)
         p = json.loads(rec["params_json"])
+        if "em_stack" in p:
+            self._db_load_stack(p["em_stack"])
+            return
         if L.is_voxel(p["shape"]) and p["shape"][4:] not in L.VOXEL_SHAPES:
             for f_ in rec["files"]:
                 if f_["kind"] == "voxel_shape":
@@ -2062,8 +2830,6 @@ class App(ttk.Frame):
                     self.v_wg.set(v)
         if p.get("f0"):
             self.v_freq.set(f"{p['f0']:g}")
-        if p.get("eps_r"):
-            self.v_eps.set(f"{p['eps_r']:g}")
         if p.get("rule") in L.EPS_RULES:
             self.v_rule.set(L.EPS_RULES[p["rule"]])
         self._toggle_a(); self._toggle_sample(); self._toggle_freq()

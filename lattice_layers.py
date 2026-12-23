@@ -11,37 +11,60 @@ lattice_layers.py - многослойные и градиентные решё�
 механически связаны. Если размеры разные или формы разные, связность не гарантируется -
 модуль проверяет число связных компонент итоговой модели.
 
-Электромагнитная оценка - метод матриц передачи (ТММ) по эффективной ε каждого слоя
-(формула смешения - грубое приближение, не расчёт реальной геометрии).
+Электромагнитный расчёт по реальной геометрии выполняет lattice_em. Здесь ε слоя по формуле смешения -
+только оценка для графика профиля.
 """
-import math
+
 
 import numpy as np
+import scipy.sparse as sp
+from scipy.sparse.linalg import bicgstab
 
 import lattice_cell as L
 import manifold3d as mf
 
-PROFILES = {
-    "linear": "Линейный по f",
-    "power": "Степенной по f (показатель p)",
-    "eps_lin": "Линейный по ε эфф.",
-    "eps_exp": "Экспоненциальный по ε эфф. (ln ε линейно)",
-}
+SOLID = "solid"                                  # слой из сплошного материала (без решётки)
+L.SHAPE_RU[SOLID] = "сплошной материал"
+_HOM = {}
 
 
-def gradient_fs(f0, f1, n, profile="linear", p=2.0, eps_resin=3.0, rule="bruggeman"):
-    """Доли f для n слоёв (по центрам слоёв) от f0 (слой 1) до f1 (последний слой)."""
-    t = (np.arange(n) + 0.5) / n
-    if profile == "linear":
-        f = f0 + (f1 - f0) * t
-    elif profile == "power":
-        f = f0 + (f1 - f0) * t ** p
-    else:
-        e0 = L.eps_effective(f0, eps_resin, rule)
-        e1 = L.eps_effective(f1, eps_resin, rule)
-        e = e0 + (e1 - e0) * t if profile == "eps_lin" else e0 * (e1 / e0) ** t
-        f = np.array([L.f_for_eps(x, eps_resin, rule) for x in e])
-    return [float(min(max(x, 0.01), 0.99)) for x in f]
+def homogenize(shape, s, eps_mat, axis=0, n=24):
+    """Эффективная комплексная ε решётки с учётом геометрии ячейки: квазистатическая гомогенизация
+    (периодическая задача div(ε grad φ) = 0, поле вдоль axis). Справедлива при a много меньше длины волны
+    в материале; границы слоёв и резонансы не учитывает."""
+    eps_mat = complex(eps_mat)
+    if shape == SOLID:
+        return eps_mat
+    if L.is_voxel(shape):
+        n0 = L.voxel_array(shape).shape[0]
+        n = n0 * max(1, int(round(n / n0)))
+    g = (np.arange(n) + 0.5) / n
+    X, Y, Z = np.meshgrid(g, g, g, indexing="ij")
+    occ = L.occupancy(shape, s, np.c_[X.ravel(), Y.ravel(), Z.ravel()]).reshape(n, n, n)
+    key = (np.packbits(occ).tobytes(), n, eps_mat, axis)
+    if key not in _HOM:
+        e = np.where(occ, eps_mat, 1.0 + 0j)
+        idx = np.arange(n ** 3).reshape(n, n, n)
+        rows, cols, vals, faces = [], [], [], []
+        diag = np.zeros(n ** 3, complex)
+        rhs = np.zeros(n ** 3, complex)
+        for ax in range(3):
+            en = np.roll(e, -1, ax)
+            face = (2 * e * en / (e + en)).ravel()           # гармоническое среднее на грани
+            i, j = idx.ravel(), np.roll(idx, -1, ax).ravel()
+            rows += [i, j]; cols += [j, i]; vals += [-face, -face]
+            np.add.at(diag, i, face); np.add.at(diag, j, face)
+            if ax == axis:
+                np.add.at(rhs, i, -face); np.add.at(rhs, j, face)
+            faces.append(face)
+        A = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n ** 3,) * 2)
+        A = A + sp.diags(diag)
+        phi, info = bicgstab(A, rhs, rtol=1e-7, maxiter=5000, M=sp.diags(1 / diag))
+        if info:
+            raise ValueError("Гомогенизация слоя не сошлась")
+        i, j = idx.ravel(), np.roll(idx, -1, axis).ravel()
+        _HOM[key] = complex(np.mean(faces[axis] * (1 - (phi[j] - phi[i]))))
+    return _HOM[key]
 
 
 def plan_layers(layers, dmin=0.3, gapmin=0.5, common_a=True, seg=32):
@@ -51,16 +74,26 @@ def plan_layers(layers, dmin=0.3, gapmin=0.5, common_a=True, seg=32):
     layers = [dict(x, f=float(L.voxel_array(x["shape"]).mean())) if L.is_voxel(x["shape"]) else x
               for x in layers]                         # у воксельных слоёв f задаётся фигурой
     for i, ly in enumerate(layers, 1):
+        if ly["shape"] == SOLID:
+            base.append(None)
+            continue
         r = L.optimise(ly["shape"], ly["f"], dmin, gapmin, a_req=ly.get("a") or None, seg=seg, refine=True)
         if r["closed"] and not ly.get("a"):
             raise ValueError(f"Слой {i}: при f = {ly['f'] * 100:.0f} % ({L.SHAPE_RU[ly['shape']]}) поры замкнуты - "
                              "задайте другую форму или f, либо размер a вручную.")
         base.append(r)
     if common_a:
-        cands = [(ly.get("a") or r["a_rec"]) for ly, r in zip(layers, base) if not r["closed"] or ly.get("a")]
-        a_common = max(cands)
+        cands = [(ly.get("a") or r["a_rec"]) for ly, r in zip(layers, base)
+                 if r is not None and (not r["closed"] or ly.get("a"))]
+        a_common = max(cands, default=1.0)
     plan, z = [], 0.0
     for i, (ly, r) in enumerate(zip(layers, base), 1):
+        if r is None:
+            T = float(ly["thickness"])
+            plan.append(dict(i=i, shape=SOLID, f=1.0, s=0.0, a=T, nz=1, T_req=T, T_used=T, z0=z, z1=z + T,
+                             feat_mm=T, gap_mm=0.0, ok=True, a_min=0.0, a_rec=0.0))
+            z += T
+            continue
         a = a_common if common_a else (ly.get("a") or r["a_rec"])
         nz = max(1, int(round(ly["thickness"] / a)))
         T = nz * a
@@ -76,7 +109,7 @@ def plan_layers(layers, dmin=0.3, gapmin=0.5, common_a=True, seg=32):
                          T_used=T, z0=z, z1=z + T, feat_mm=feat_mm, gap_mm=gap_mm, ok=ok, a_min=r["a_min"],
                          a_rec=r["a_rec"]))
         z += T
-    if not common_a and len({round(x["a"], 4) for x in plan}) > 1:
+    if not common_a and len({round(x["a"], 4) for x in plan if x["shape"] != SOLID}) > 1:
         warns.append("Размеры ячеек слоёв различаются: сетки в плоскости XY не совпадают, слои могут быть "
                      "связаны лишь частично (проверка связности выполняется при построении модели)")
     return plan, warns
@@ -86,7 +119,10 @@ def build_stack(plan, W, H, fit="stretch", seg=32):
     """Единая модель всех слоёв. Возвращает (Manifold, info)."""
     parts = []
     for ly in plan:
-        m, _ = L.build_sample(ly["shape"], ly["s"], ly["a"], (W, H, ly["T_used"]), fit, seg)
+        if ly["shape"] == SOLID:
+            m = mf.Manifold.cube((W, H, ly["T_used"]))
+        else:
+            m, _ = L.build_sample(ly["shape"], ly["s"], ly["a"], (W, H, ly["T_used"]), fit, seg)
         parts.append(m.translate((0, 0, ly["z0"])))
     body = mf.Manifold.batch_boolean(parts, mf.OpType.Add) if len(parts) > 1 else parts[0]
     Ttot = plan[-1]["z1"]
@@ -95,56 +131,20 @@ def build_stack(plan, W, H, fit="stretch", seg=32):
     except Exception:                                                # noqa: BLE001
         ncomp = -1
     return body, dict(T=Ttot, f_total=body.volume() / (W * H * Ttot), n_components=ncomp,
-                      n_cells=sum(ly["nz"] for ly in plan))
+                      n_cells=sum(ly["nz"] for ly in plan if ly["shape"] != SOLID))
 
 
-def layer_eps(plan, eps_resin, rule="bruggeman"):
-    """Комплексная эффективная ε каждого слоя (оценка по формуле смешения)."""
-    return [L.eps_effective(ly["f"], eps_resin, rule) for ly in plan]
+def layer_eps(plan, eps_mat, axis=0):
+    """Комплексная эффективная ε каждого слоя с учётом геометрии (см. homogenize)."""
+    return [homogenize(ly["shape"], ly["s"], eps_mat, axis) for ly in plan]
 
 
-def tmm(plan, eps_resin, rule, freqs_ghz, mode="twoport", wave="te10", a_wg=22.86):
-    """Метод матриц передачи.
-    mode : "twoport" - образец в линии, с обеих сторон воздух (S11, S21);
-           "metal"   - за образцом металлическая стенка (коэффициент отражения Г).
-    wave : "te10" - волна H10 в прямоугольном волноводе шириной a_wg (мм); "plane" - нормальное падение.
-    ε = ε' - jε'' (зависимость exp(j w t)). Возвращает dict(f, S11, S21, A)."""
-    f = np.asarray(freqs_ghz, float)
-    k0 = 2 * np.pi * f / 299.792458                                   # 1/мм
-    kc = np.pi / a_wg if wave == "te10" else 0.0
-    eps_l = layer_eps(plan, eps_resin, rule)
-    d = [ly["T_used"] for ly in plan]
-    kz0 = np.sqrt(np.maximum(k0 ** 2 - kc ** 2, 0).astype(complex))
-    valid = k0 > kc
-    Z0 = np.where(valid, k0 / np.where(valid, kz0, 1), np.nan)
-    A = np.ones_like(f, complex); B = np.zeros_like(A); C = np.zeros_like(A); D = np.ones_like(A)
-    for e, dd in zip(eps_l, d):
-        kz = np.sqrt(e * k0 ** 2 - kc ** 2 + 0j)
-        Z = k0 / kz
-        dl = kz * dd
-        a11, a12, a21, a22 = np.cos(dl), 1j * Z * np.sin(dl), 1j * np.sin(dl) / Z, np.cos(dl)
-        A, B, C, D = A * a11 + B * a21, A * a12 + B * a22, C * a11 + D * a21, C * a12 + D * a22
-    if mode == "twoport":
-        den = A + B / Z0 + C * Z0 + D
-        S11 = (A + B / Z0 - C * Z0 - D) / den
-        S21 = 2 / den
-        Aabs = 1 - np.abs(S11) ** 2 - np.abs(S21) ** 2
-    else:
-        Zin = B / D
-        S11 = (Zin - Z0) / (Zin + Z0)
-        S21 = np.zeros_like(S11)
-        Aabs = 1 - np.abs(S11) ** 2
-    nan = ~valid
-    S11[nan] = np.nan; S21[nan] = np.nan; Aabs[nan] = np.nan
-    return dict(f=f, S11=S11, S21=S21, A=Aabs, eps=eps_l)
-
-
-def plan_text(plan, warns, W, H, info=None, eps_resin=None, rule="bruggeman"):
+def plan_text(plan, warns, W, H, info=None, eps_resin=None, axis=0):
     out = [f"МНОГОСЛОЙНАЯ СТРУКТУРА: сечение {W:g} x {H:g} мм, слоёв: {len(plan)}, "
            f"полная толщина {plan[-1]['z1']:.2f} мм", "",
            f"{'№':>2} {'форма':<22}{'f,%':>6}{'a,мм':>7}{'яч.z':>5}{'T,мм':>7}{'стойка':>8}{'просвет':>8}"
            + (f"{'ε′ эфф':>8}" if eps_resin is not None else "")]
-    eps = layer_eps(plan, eps_resin, rule) if eps_resin is not None else None
+    eps = layer_eps(plan, eps_resin, axis) if eps_resin is not None else None
     for k, ly in enumerate(plan):
         out.append(f"{ly['i']:>2} {L.SHAPE_RU[ly['shape']]:<22}{ly['f'] * 100:>6.1f}{ly['a']:>7.2f}{ly['nz']:>5}"
                    f"{ly['T_used']:>7.2f}{ly['feat_mm']:>8.2f}{ly['gap_mm']:>8.2f}"
@@ -159,6 +159,7 @@ def plan_text(plan, warns, W, H, info=None, eps_resin=None, rule="bruggeman"):
     if warns:
         out.append("")
         out += ["ВНИМАНИЕ: " + w for w in warns]
-    out += ["", "ε эфф. слоя - оценка по формуле смешения (не учитывает реальную геометрию, анизотропию "
-                "и резонансы решётки); для точных данных используйте измерения или численное моделирование."]
+    if eps is not None:
+        out += ["", "ε′ эфф. слоя - квазистатическая гомогенизация ячейки (геометрия учтена; границы слоёв и "
+                    "резонансы - нет)."]
     return out
